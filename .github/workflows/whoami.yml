@@ -1,0 +1,75 @@
+# DAY 2: prove GitHub -> AWS works in each account, with no stored keys.
+# Run it from the Actions tab (Run workflow). Expect:
+#   - "claims" prints the identity GitHub vouches for (compare 'sub' with the bootstrap output)
+#   - dev/staging/prod each print their own account ID (prod waits for your approval)
+#   - "negative-test" proves a job WITHOUT an environment can't get the deploy role
+name: whoami
+
+on:
+  workflow_dispatch:
+
+permissions: {} # nothing by default; each job asks for exactly what it needs
+
+env:
+  AWS_REGION: ca-central-1
+
+jobs:
+  claims:
+    name: Show my OIDC claims
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write # lets the job request an OIDC token
+    steps:
+      - name: Decode the token's claims (the token itself is never printed)
+        run: |
+          token=$(curl -sS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=sts.amazonaws.com" | jq -r .value)
+          python3 -c 'import sys,base64; p=sys.stdin.read().split(".")[1]; p+="="*(-len(p)%4); print(base64.urlsafe_b64decode(p).decode())' <<<"$token" \
+            | jq '{sub, aud, repository, repository_id, repository_owner_id, ref, environment, job_workflow_ref}'
+
+  assume-deploy-role:
+    name: Deploy role in ${{ matrix.env }}
+    needs: claims
+    runs-on: ubuntu-latest
+    strategy:
+      max-parallel: 1 # one at a time, like a promotion
+      matrix:
+        env: [dev, staging, prod]
+    environment: ${{ matrix.env }} # -> sub = repo:...:environment:<env>; prod pauses for approval
+    permissions:
+      id-token: write
+    env:
+      ACCOUNT: ${{ fromJSON(vars.AWS_ACCOUNTS)[matrix.env] }}
+    steps:
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: arn:aws:iam::${{ env.ACCOUNT }}:role/gha-deploy
+          aws-region: ${{ env.AWS_REGION }}
+          allowed-account-ids: ${{ env.ACCOUNT }}
+          role-session-name: whoami-${{ github.run_id }}
+      - run: aws sts get-caller-identity
+
+  negative-test:
+    name: No environment -> deploy role must be refused
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+    env:
+      ACCOUNT: ${{ fromJSON(vars.AWS_ACCOUNTS).dev }}
+    steps:
+      - id: try
+        continue-on-error: true
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: arn:aws:iam::${{ env.ACCOUNT }}:role/gha-deploy
+          aws-region: ${{ env.AWS_REGION }}
+          retry-max-attempts: 1
+      - name: Assert it was refused
+        env:
+          OUTCOME: ${{ steps.try.outcome }}
+        run: |
+          if [ "$OUTCOME" = "success" ]; then
+            echo "::error::The deploy role accepted a job without an environment. Check its trust policy."
+            exit 1
+          fi
+          echo "Refused, as designed: the trust policy only accepts sub = ...:environment:dev"

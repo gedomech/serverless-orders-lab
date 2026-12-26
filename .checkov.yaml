@@ -1,0 +1,10 @@
+# Checkov: 1,000+ built-in IaC checks. Exceptions live NEXT TO the resource as
+#   # checkov:skip=<ID>: <reason>
+# so every exception is reviewed in the same PR as the code it excuses.
+# Nothing is skipped globally here on purpose.
+framework:
+  - terraform
+compact: true
+quiet: true            # show failures only
+download-external-modules: false
+skip-download: true   # no calls to the Prisma Cloud API; runs fully offline

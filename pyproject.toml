@@ -1,0 +1,23 @@
+# Tool configuration only (this is not a package). Runtime code has no dependencies.
+[project]
+name = "serverless-orders-lab"
+version = "0.0.0"
+requires-python = ">=3.14"
+
+[tool.pytest.ini_options]
+pythonpath = ["app"]
+testpaths = ["app/tests"]
+
+[tool.ruff]
+target-version = "py314"
+line-length = 100
+src = ["app"]
+
+[tool.ruff.lint]
+# E/F/W = errors and pyflakes, I = import order, B = bugbear, UP = modern syntax,
+# S = flake8-bandit security rules (this is the SAST gate for Python in the labs)
+select = ["E", "F", "W", "I", "B", "UP", "S"]
+
+[tool.ruff.lint.per-file-ignores]
+"app/tests/**" = ["S101"]   # assert is fine in tests
+"scripts/**" = ["S603", "S607"]

@@ -1,0 +1,12 @@
+# zizmor: static analysis of the workflows themselves (injection, over-broad permissions,
+# credential persistence, unpinned actions...). Ignore a finding only with a reason.
+rules:
+  unpinned-uses:
+    config:
+      policies:
+        "*": hash-pin
+  # zizmor suggests the newer "$/" self-repository syntax for local reusable workflows,
+  # but actionlint (1.7.12) does not accept it yet. "./" in a reusable-workflow call already
+  # resolves to the same commit, so nothing is lost. Revisit when actionlint supports "$/".
+  self-repository:
+    disable: true

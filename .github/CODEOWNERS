@@ -1,0 +1,9 @@
+# Who must review what. Replace gedomech. With branch rules requiring code-owner review
+# this matters in a team; solo, it documents ownership, and the "guard" workflow (day 9) enforces
+# the protected paths below.
+*                     @gedomech
+/.github/             @gedomech
+/infra/bootstrap/     @gedomech
+/policy/              @gedomech
+/CLAUDE.md            @gedomech
+/.claude/             @gedomech

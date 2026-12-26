@@ -1,0 +1,7 @@
+# Copy to github.auto.tfvars (git-ignored) and fill in. Same values for all three accounts.
+# Get the IDs with:  gh api repos/<owner>/serverless-orders-lab --jq '{repo_id: .id, owner_id: .owner.id}'
+github_owner    = "your-github-user"
+github_repo     = "serverless-orders-lab"
+github_owner_id = "12345678"
+github_repo_id  = "987654321"
+owner           = "lab-owner"
