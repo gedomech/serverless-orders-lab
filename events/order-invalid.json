@@ -1,0 +1,8 @@
+[
+  {
+    "EventBusName": "orders-dev",
+    "Source": "lab.orders",
+    "DetailType": "OrderPlaced",
+    "Detail": "{\"order_id\": \"1002\", \"customer_id\": \"\", \"items\": [{\"sku\": \"X\", \"qty\": -1, \"unit_price\": \"5\"}]}"
+  }
+]

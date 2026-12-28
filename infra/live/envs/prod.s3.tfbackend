@@ -1,0 +1,6 @@
+# Backend settings for prod. The bucket is added on the command line:
+#   terraform init -backend-config=envs/prod.s3.tfbackend -backend-config="bucket=tfstate-<account>-ca-central-1"
+key          = "orders/live.tfstate"
+region       = "ca-central-1"
+encrypt      = true
+use_lockfile = true # S3 native locking (Terraform 1.10+), no DynamoDB table
