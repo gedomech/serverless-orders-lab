@@ -1,0 +1,143 @@
+{
+  "Comment": "Order intake: validate (Lambda), store (DynamoDB), announce (EventBridge). Input = the EventBridge event.",
+  "StartAt": "ValidateOrder",
+  "States": {
+    "ValidateOrder": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${validate_alias_arn}",
+        "Payload.$": "$.detail"
+      },
+      "ResultSelector": {
+        "result.$": "$.Payload"
+      },
+      "ResultPath": "$.validation",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "Lambda.ServiceException",
+            "Lambda.AWSLambdaException",
+            "Lambda.SdkClientException",
+            "Lambda.TooManyRequestsException"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 3,
+          "BackoffRate": 2,
+          "JitterStrategy": "FULL"
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "ResultPath": "$.error",
+          "Next": "Failed"
+        }
+      ],
+      "Next": "IsValid"
+    },
+    "IsValid": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Variable": "$.validation.result.valid",
+          "BooleanEquals": true,
+          "Next": "SaveOrder"
+        }
+      ],
+      "Default": "PublishRejected"
+    },
+    "SaveOrder": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::dynamodb:putItem",
+      "Parameters": {
+        "TableName": "${table_name}",
+        "Item": {
+          "pk": { "S.$": "$.validation.result.order.order_id" },
+          "customer_id": { "S.$": "$.validation.result.order.customer_id" },
+          "total": { "N.$": "$.validation.result.order.total" },
+          "status": { "S": "ACCEPTED" },
+          "received_at": { "S.$": "$$.Execution.StartTime" },
+          "execution": { "S.$": "$$.Execution.Id" }
+        },
+        "ConditionExpression": "attribute_not_exists(pk)"
+      },
+      "ResultPath": null,
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "DynamoDB.ProvisionedThroughputExceededException",
+            "DynamoDB.RequestLimitExceeded",
+            "DynamoDB.InternalServerErrorException",
+            "DynamoDB.ThrottlingException"
+          ],
+          "IntervalSeconds": 1,
+          "MaxAttempts": 3,
+          "BackoffRate": 2
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["DynamoDB.ConditionalCheckFailedException"],
+          "ResultPath": null,
+          "Next": "AlreadyProcessed"
+        },
+        {
+          "ErrorEquals": ["States.ALL"],
+          "ResultPath": "$.error",
+          "Next": "Failed"
+        }
+      ],
+      "Next": "PublishAccepted"
+    },
+    "PublishAccepted": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::events:putEvents",
+      "Parameters": {
+        "Entries": [
+          {
+            "EventBusName": "${bus_name}",
+            "Source": "${event_source}.workflow",
+            "DetailType": "OrderAccepted",
+            "Detail": {
+              "order_id.$": "$.validation.result.order.order_id",
+              "total.$": "$.validation.result.order.total",
+              "execution.$": "$$.Execution.Id"
+            }
+          }
+        ]
+      },
+      "ResultPath": null,
+      "End": true
+    },
+    "PublishRejected": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::events:putEvents",
+      "Parameters": {
+        "Entries": [
+          {
+            "EventBusName": "${bus_name}",
+            "Source": "${event_source}.workflow",
+            "DetailType": "OrderRejected",
+            "Detail": {
+              "order.$": "$.detail",
+              "reasons.$": "$.validation.result.reasons",
+              "execution.$": "$$.Execution.Id"
+            }
+          }
+        ]
+      },
+      "ResultPath": null,
+      "End": true
+    },
+    "AlreadyProcessed": {
+      "Type": "Succeed",
+      "Comment": "Same order_id seen before: EventBridge delivers at least once, so duplicates are expected and ignored."
+    },
+    "Failed": {
+      "Type": "Fail",
+      "Error": "OrderWorkflowFailed",
+      "Cause": "An unexpected error; see the execution history and $.error"
+    }
+  }
+}
