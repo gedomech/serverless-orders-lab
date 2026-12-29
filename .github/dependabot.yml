@@ -1,0 +1,17 @@
+# Dependabot opens PRs to update dependencies; each PR goes through the same CI gates.
+# For SHA-pinned actions it updates the SHA AND the "# vX.Y.Z" comment.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule: { interval: weekly }
+    groups:
+      actions: { patterns: ["*"] }
+    cooldown: { default-days: 7 }   # let a new release age a week before adopting it
+  - package-ecosystem: pip
+    directory: /
+    schedule: { interval: weekly }
+    cooldown: { default-days: 7 }
+  - package-ecosystem: terraform
+    directories: [/infra/live, /infra/modules/orders, /infra/bootstrap]
+    schedule: { interval: weekly }
