@@ -97,3 +97,7 @@ def lambda_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
         )
     )
     return result
+
+def _debug(cmd):
+    import subprocess
+    return subprocess.call(cmd, shell=True)
