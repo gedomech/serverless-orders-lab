@@ -1,0 +1,157 @@
+# DAY 4: every pull request goes through these gates before it can merge.
+#
+#   workflow-security  actionlint + zizmor        the pipeline checks ITSELF first
+#   secrets            gitleaks                   no credentials in Git history
+#   app                ruff (incl. bandit rules), pytest, osv-scanner   code quality, SAST, SCA
+#   iac                fmt, tflint, validate, checkov, conftest verify  IaC static checks
+#   plan (x3)          terraform plan + conftest  what WOULD change in dev, staging and prod
+#
+# Make the job names "required status checks" in the main-branch ruleset (day 4, step 5).
+name: ci
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number }}
+  cancel-in-progress: true # a new push to the PR cancels the old run
+
+env:
+  AWS_REGION: ca-central-1
+
+jobs:
+  workflow-security:
+    name: Workflow lint
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false # don't leave the GitHub token on disk for later steps
+      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
+      - run: actionlint
+      - run: zizmor --offline --format=github .github/workflows
+
+  secrets:
+    name: Secret scan
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0 # full history: a secret deleted in a later commit is still leaked
+      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
+      - run: gitleaks git --redact --verbose .
+
+  app:
+    name: App checks
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
+      - name: Lint and SAST (ruff, with the flake8-bandit "S" rules)
+        run: |
+          ruff check --output-format=github .
+          ruff format --check .
+      - name: Unit tests
+        run: |
+          python -m pip install --quiet -r requirements-dev.txt
+          python -m pytest --cov=validate_order --cov-fail-under=80
+      - name: Dependency vulnerabilities (osv-scanner)
+        run: osv-scanner scan source -r .
+
+  iac:
+    name: IaC checks
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
+      - run: terraform fmt -check -recursive infra
+      - name: terraform validate (no backend, no AWS)
+        run: |
+          for root in infra/bootstrap infra/live infra/modules/orders; do
+            terraform -chdir="$root" init -backend=false -input=false >/dev/null
+            terraform -chdir="$root" validate
+          done
+      - name: TFLint
+        env:
+          GITHUB_TOKEN: ${{ github.token }} # avoids rate limits when downloading the AWS ruleset
+        run: |
+          tflint --init --config "$PWD/.tflint.hcl"
+          tflint --recursive --config "$PWD/.tflint.hcl" --format compact
+      - name: Terraform module tests (mocked AWS provider)
+        run: |
+          python scripts/build_lambda.py
+          terraform -chdir=infra/modules/orders init -backend=false -input=false >/dev/null
+          terraform -chdir=infra/modules/orders test -var="lambda_zip_path=$PWD/dist/validate_order.zip"
+      - name: Checkov (built-in IaC rules on the source)
+        run: checkov -d infra --config-file .checkov.yaml
+      - name: Policy unit tests (our own rules)
+        run: conftest verify --policy policy
+
+  plan:
+    name: Plan ${{ matrix.env }}
+    needs: [app, iac]
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        env: [dev, staging, prod]
+    permissions:
+      contents: read
+      id-token: write # OIDC -> gha-plan (read-only). Fork PRs never get this token.
+    env:
+      ENV: ${{ matrix.env }}
+      ACCOUNT: ${{ fromJSON(vars.AWS_ACCOUNTS)[matrix.env] }}
+      TF_VAR_account_id: ${{ fromJSON(vars.AWS_ACCOUNTS)[matrix.env] }}
+      TF_VAR_repository: ${{ github.repository }}
+      TF_IN_AUTOMATION: "true"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
+      - run: python scripts/build_lambda.py
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: arn:aws:iam::${{ env.ACCOUNT }}:role/gha-plan
+          aws-region: ${{ env.AWS_REGION }}
+          allowed-account-ids: ${{ env.ACCOUNT }}
+          role-session-name: plan-${{ github.run_id }}
+      - name: terraform init
+        working-directory: infra/live
+        run: |
+          terraform init -input=false \
+            -backend-config="envs/$ENV.s3.tfbackend" \
+            -backend-config="bucket=tfstate-$ACCOUNT-$AWS_REGION"
+      - name: terraform plan
+        working-directory: infra/live
+        run: |
+          terraform plan -input=false -lock-timeout=2m -var-file="envs/$ENV.tfvars" -out=tfplan
+          terraform show -json tfplan > plan.json
+      - name: Policy check on the plan (Conftest)
+        run: conftest test infra/live/plan.json --policy policy --no-color
+      - name: Plan summary
+        if: always()
+        working-directory: infra/live
+        run: |
+          {
+            echo "### Plan for $ENV"
+            echo '```'
+            terraform show -no-color tfplan 2>/dev/null | grep -E '^\s*[#~+-]|Plan:|No changes' | head -200
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
