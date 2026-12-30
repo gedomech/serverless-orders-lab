@@ -1,0 +1,121 @@
+# Reusable: deploy the already-built zip to ONE environment. Called by cd.yml three times.
+#
+#   plan   (no environment, gha-plan role)   verify the artifact, plan, policy-check, upload the plan
+#   apply  (environment = <env>, gha-deploy) apply EXACTLY that saved plan, then smoke test
+#
+# Splitting plan from apply means the prod reviewer can read the prod plan in the run summary
+# BEFORE approving. Terraform refuses a saved plan if the state changed since, so an approval
+# given yesterday can't apply something different today.
+name: deploy-env
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        description: dev, staging or prod
+        type: string
+        required: true
+
+permissions: {}
+
+env:
+  AWS_REGION: ca-central-1
+  ENV: ${{ inputs.environment }}
+  ACCOUNT: ${{ fromJSON(vars.AWS_ACCOUNTS)[inputs.environment] }}
+  TF_VAR_account_id: ${{ fromJSON(vars.AWS_ACCOUNTS)[inputs.environment] }}
+  TF_VAR_repository: ${{ github.repository }}
+  TF_IN_AUTOMATION: "true"
+
+jobs:
+  plan:
+    name: Plan ${{ inputs.environment }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+      attestations: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: lambda-zip
+          path: dist
+      - name: Verify the artifact (checksum + provenance attestation)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          (cd dist && sha256sum -c validate_order.zip.sha256)
+          gh attestation verify dist/validate_order.zip --repo "$GITHUB_REPOSITORY" \
+            --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/cd.yml"
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: arn:aws:iam::${{ env.ACCOUNT }}:role/gha-plan
+          aws-region: ${{ env.AWS_REGION }}
+          allowed-account-ids: ${{ env.ACCOUNT }}
+          role-session-name: plan-${{ github.run_id }}
+      - name: terraform init + plan
+        working-directory: infra/live
+        run: |
+          terraform init -input=false \
+            -backend-config="envs/$ENV.s3.tfbackend" \
+            -backend-config="bucket=tfstate-$ACCOUNT-$AWS_REGION"
+          terraform plan -input=false -lock-timeout=5m -var-file="envs/$ENV.tfvars" -out=tfplan
+          terraform show -json tfplan > plan.json
+      - name: Policy check on the plan (Conftest)
+        run: conftest test infra/live/plan.json --policy policy --no-color
+      - name: Plan summary (read this before approving prod)
+        working-directory: infra/live
+        run: |
+          {
+            echo "### Plan for $ENV"
+            echo '```'
+            terraform show -no-color tfplan | grep -E '^\s*[#~+-]|Plan:|No changes' | head -200
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tfplan-${{ inputs.environment }}
+          path: infra/live/tfplan
+          retention-days: 1 # plans can contain sensitive values; keep them briefly
+          if-no-files-found: error
+
+  apply:
+    name: Apply ${{ inputs.environment }}
+    needs: plan
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }} # GitHub checks branch rules + reviewers HERE
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: lambda-zip
+          path: dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: tfplan-${{ inputs.environment }}
+          path: infra/live
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: arn:aws:iam::${{ env.ACCOUNT }}:role/gha-deploy
+          aws-region: ${{ env.AWS_REGION }}
+          allowed-account-ids: ${{ env.ACCOUNT }}
+          role-session-name: deploy-${{ github.run_id }}
+      - name: terraform apply (the saved plan, nothing else)
+        working-directory: infra/live
+        run: |
+          terraform init -input=false \
+            -backend-config="envs/$ENV.s3.tfbackend" \
+            -backend-config="bucket=tfstate-$ACCOUNT-$AWS_REGION"
+          terraform apply -input=false -lock-timeout=5m tfplan
+          echo "Lambda version now live in $ENV: $(terraform output -raw function_version)" >> "$GITHUB_STEP_SUMMARY"
+      - name: Smoke test
+        run: bash scripts/smoke_test.sh "$ENV"
