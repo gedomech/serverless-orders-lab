@@ -29,9 +29,6 @@ resource "aws_dynamodb_table" "orders" {
     type = "S"
   }
 
-  point_in_time_recovery {
-    enabled = true
-  }
 
   server_side_encryption {
     enabled = true # with no kms_key_arn: AWS-managed key aws/dynamodb (no monthly key fee)
