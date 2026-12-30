@@ -22,7 +22,7 @@ logger.setLevel(os.environ.get("LOG_LEVEL", "INFO"))
 
 ORDER_ID = re.compile(r"^ord-[a-z0-9-]{3,40}$")
 MAX_ITEMS = 50
-MAX_TOTAL = Decimal("10000.00")
+MAX_TOTAL = Decimal("20000.00")
 CENT = Decimal("0.01")
 
 

@@ -42,7 +42,7 @@ def test_boolean_is_not_a_number():
 
 
 def test_total_limit():
-    order = {**GOOD, "items": [{"qty": 2, "unit_price": "6000"}]}
+    order = {**GOOD, "items": [{"qty": 2, "unit_price": "11000"}]}
     result = validate(order)
     assert result["valid"] is False
     assert "exceeds" in result["reasons"][0]
