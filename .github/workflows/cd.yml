@@ -1,0 +1,124 @@
+# DAY 5: every merge to main is promoted dev -> staging -> prod.
+#
+#   build    once: test, zip, SHA-256, provenance attestation (signed by GitHub, public in Sigstore)
+#   dev      plan + apply + smoke test, automatic
+#   dast     OWASP ZAP attacks dev's HTTP API (day 8; skipped until the API exists)
+#   staging  same, automatic after dev passes (environment rules: main only)
+#   prod     same; the apply job waits for YOUR approval, and the plan job verifies the attestation
+#
+# The SAME zip bytes go to all three accounts: what you tested in staging is what runs in prod.
+name: cd
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["**.md", "events/**"]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: cd-main
+  cancel-in-progress: false # never kill a deploy halfway; queue the next one instead
+
+jobs:
+  build:
+    name: Build once
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write     # Sigstore signing identity for the attestation
+      attestations: write # store the attestation in the repo
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
+      - name: Unit tests (again, main must be green on its own)
+        run: |
+          python -m pip install --quiet -r requirements-dev.txt
+          python -m pytest
+      - name: Build the zip
+        run: python scripts/build_lambda.py
+      - name: Attest build provenance ("this zip was built by this workflow from this commit")
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/validate_order.zip
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: lambda-zip
+          path: dist/
+          retention-days: 30
+          if-no-files-found: error
+
+  dev:
+    needs: build
+    uses: ./.github/workflows/deploy-env.yml
+    with:
+      environment: dev
+    permissions:
+      contents: read
+      id-token: write
+      attestations: read
+
+  dast-dev:
+    name: DAST dev (OWASP ZAP)
+    needs: dev
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # read-only role, only to look up the API URL
+    env:
+      ACCOUNT: ${{ fromJSON(vars.AWS_ACCOUNTS).dev }}
+      AWS_REGION: ca-central-1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: arn:aws:iam::${{ env.ACCOUNT }}:role/gha-plan
+          aws-region: ${{ env.AWS_REGION }}
+          allowed-account-ids: ${{ env.ACCOUNT }}
+          role-session-name: dast-${{ github.run_id }}
+      - name: Find the dev API
+        id: api
+        run: |
+          url=$(aws apigatewayv2 get-apis --query "Items[?Name=='orders-dev-api'].ApiEndpoint | [0]" --output text)
+          if [ -z "$url" ] || [ "$url" = "None" ]; then
+            echo "::notice::No orders-dev-api yet (it arrives on day 8). Skipping DAST."
+            echo "url=" >> "$GITHUB_OUTPUT"
+          else
+            echo "url=$url" >> "$GITHUB_OUTPUT"
+          fi
+      - name: ZAP API scan
+        if: steps.api.outputs.url != ''
+        env:
+          API_URL: ${{ steps.api.outputs.url }}
+        run: bash scripts/zap_scan.sh "$API_URL"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always() && steps.api.outputs.url != ''
+        with:
+          name: zap-report
+          path: zap-out/zap-report.*
+          retention-days: 14
+
+  staging:
+    needs: [dev, dast-dev]
+    uses: ./.github/workflows/deploy-env.yml
+    with:
+      environment: staging
+    permissions:
+      contents: read
+      id-token: write
+      attestations: read
+
+  prod:
+    needs: staging
+    uses: ./.github/workflows/deploy-env.yml
+    with:
+      environment: prod
+    permissions:
+      contents: read
+      id-token: write
+      attestations: read
