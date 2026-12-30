@@ -2,3 +2,4 @@
 # osv-scanner reads this file; Dependabot opens PRs to bump it.
 pytest==9.2.0
 pytest-cov==7.1.0
+requests==2.19.0
